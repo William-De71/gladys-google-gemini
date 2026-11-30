@@ -9,6 +9,7 @@ import {
   toGeminiContents,
   toGeminiToolConfig,
   toGeminiTools,
+  breakRequiredRefLoops,
   toOpenAiCompletion,
   toOpenAiUsage,
 } from '../src/convert.js';
@@ -187,6 +188,67 @@ test('tools: JSON Schema kept as parametersJsonSchema, a description always set'
   );
   assert.deepEqual(toGeminiTools([]), []);
   assert.deepEqual(toGeminiTools(undefined), []);
+});
+
+test('tools: a recursive schema whose loop is only required fields is made breakable', () => {
+  // The shape of the scene actions of the core (zod toJSONSchema): `if` is a
+  // required array of actions with minItems 1, which Gemini refuses.
+  const schema = {
+    type: 'object',
+    properties: {
+      actions: {
+        type: 'array',
+        minItems: 1,
+        items: { type: 'array', items: { $ref: '#/$defs/__schema0' } },
+      },
+    },
+    required: ['actions'],
+    $defs: {
+      __schema0: {
+        oneOf: [
+          {
+            type: 'object',
+            properties: { type: { const: 'sms.send' }, text: { type: 'string' } },
+            required: ['type', 'text'],
+          },
+          {
+            type: 'object',
+            properties: {
+              type: { const: 'condition.if-then-else' },
+              if: { type: 'array', minItems: 1, items: { $ref: '#/$defs/__schema0' } },
+              then: {
+                type: 'array',
+                items: { type: 'array', items: { $ref: '#/$defs/__schema0' } },
+              },
+            },
+            required: ['type', 'if', 'then'],
+          },
+        ],
+      },
+      room: { type: 'string', enum: ['salon'] },
+    },
+  };
+  const before = JSON.stringify(schema);
+  const [{ functionDeclarations }] = toGeminiTools([
+    {
+      type: 'function',
+      function: { name: 'scene_create', description: 'Create', parameters: schema },
+    },
+  ]);
+  const sent = functionDeclarations[0].parametersJsonSchema;
+  assert.equal(sent.$defs.__schema0.oneOf[1].properties.if.minItems, undefined);
+  // The top-level array does not lead back through `actions` itself, but its
+  // items reach the recursive definition: relaxed too, harmless.
+  assert.equal(sent.properties.actions.minItems, undefined);
+  assert.deepEqual(sent.$defs.__schema0.oneOf[1].required, ['type', 'if', 'then']);
+  assert.equal(JSON.stringify(schema), before, 'the schema of the core is not changed');
+
+  const flat = {
+    type: 'object',
+    properties: { list: { type: 'array', minItems: 1, items: { $ref: '#/$defs/room' } } },
+    $defs: { room: { type: 'string' } },
+  };
+  assert.equal(breakRequiredRefLoops(flat), flat, 'no loop: the same object');
 });
 
 test('tool_choice: required is ANY, a named function is allowed alone', () => {

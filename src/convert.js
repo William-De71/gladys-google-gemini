@@ -323,11 +323,100 @@ export function toGeminiContents(messages, signatures = createSignatureStore()) 
   return out;
 }
 
+/** The name of the definition a local `$ref` points to, or undefined. */
+function refName(ref) {
+  const match = typeof ref === 'string' ? /^#\/(?:\$defs|definitions)\/(.+)$/.exec(ref) : null;
+  return match ? match[1].replace(/~1/g, '/').replace(/~0/g, '~') : undefined;
+}
+
+/** The definitions referenced anywhere in a schema node. */
+function collectRefs(node, into = new Set()) {
+  if (Array.isArray(node)) {
+    node.forEach((item) => collectRefs(item, into));
+  } else if (node && typeof node === 'object') {
+    for (const [key, value] of Object.entries(node)) {
+      if (key === '$ref') {
+        const name = refName(value);
+        if (name !== undefined) {
+          into.add(name);
+        }
+      } else if (key !== 'enum' && key !== 'const' && key !== 'default' && key !== 'examples') {
+        collectRefs(value, into);
+      }
+    }
+  }
+  return into;
+}
+
+/**
+ * @description Gemini refuses (HTTP 400 "ref loops are only supported if they
+ * include optional or nullable property values, or a potentially-zero-length
+ * array items") a recursive schema whose loop only goes through required
+ * fields. The core writes one for the scene actions: the `if` of
+ * `condition.if-then-else` and `condition.while` is a required array of
+ * actions with `minItems: 1`. The `minItems` of the arrays that lead back to
+ * a recursive definition is dropped, which lets the loop end; the core checks
+ * the arguments again with its own schema, so nothing is lost.
+ * @param {object} schema - The JSON Schema of a tool.
+ * @returns {object} The same object when it has no such loop, else a copy.
+ */
+export function breakRequiredRefLoops(schema) {
+  const defs = { ...(schema.definitions ?? {}), ...(schema.$defs ?? {}) };
+  const names = Object.keys(defs);
+  if (names.length === 0) {
+    return schema;
+  }
+  const edges = new Map(names.map((name) => [name, collectRefs(defs[name])]));
+  const reaches = (from, target) => {
+    const seen = new Set();
+    const stack = [...(edges.get(from) ?? [])];
+    while (stack.length > 0) {
+      const name = stack.pop();
+      if (name === target) {
+        return true;
+      }
+      if (!seen.has(name)) {
+        seen.add(name);
+        stack.push(...(edges.get(name) ?? []));
+      }
+    }
+    return false;
+  };
+  const recursive = new Set(names.filter((name) => reaches(name, name)));
+  if (recursive.size === 0) {
+    return schema;
+  }
+
+  const relax = (node) => {
+    if (Array.isArray(node)) {
+      return node.map(relax);
+    }
+    if (!node || typeof node !== 'object') {
+      return node;
+    }
+    const out = {};
+    for (const [key, value] of Object.entries(node)) {
+      out[key] =
+        key === 'enum' || key === 'const' || key === 'default' || key === 'examples'
+          ? value
+          : relax(value);
+    }
+    if (typeof out.minItems === 'number' && out.minItems > 0) {
+      const inner = collectRefs([node.items, node.prefixItems]);
+      if ([...inner].some((name) => recursive.has(name))) {
+        delete out.minItems;
+      }
+    }
+    return out;
+  };
+  return relax(schema);
+}
+
 /**
  * @description OpenAI tools -> one Gemini tool with function declarations.
  * The JSON Schema of the core goes in `parametersJsonSchema`, which takes
  * JSON Schema as it is (the older `parameters` field only takes an OpenAPI
- * subset).
+ * subset), apart from the required ref loops (see `breakRequiredRefLoops`).
  * @param {Array<object>} tools - The tools of the core.
  * @returns {Array<object>} `[{ functionDeclarations }]`, or [] without tools.
  */
@@ -345,7 +434,7 @@ export function toGeminiTools(tools) {
       };
       const parameters = tool.function.parameters;
       if (parameters && typeof parameters === 'object' && !Array.isArray(parameters)) {
-        declaration.parametersJsonSchema = parameters;
+        declaration.parametersJsonSchema = breakRequiredRefLoops(parameters);
       }
       return declaration;
     });
