@@ -5,6 +5,12 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/). This file is generated at
 each release from the Conventional Commits: do not edit it by hand.
 
+## [0.1.2] - 2026-12-01
+
+### Fixed
+
+- send tool schemas again lighter when Gemini finds them too complex ([4eb1a0f](https://github.com/William-De71/gladys-google-gemini/commit/4eb1a0f60270b8cbb1088eaa1ebe4909ddbe7c48))
+
 ## [0.1.1] - 2026-11-30
 
 ### Fixed
@@ -23,5 +29,6 @@ each release from the Conventional Commits: do not edit it by hand.
 - **configuration:** "Test the connection" button; connection status checked without spending tokens; requests sent with logging off (`store: false`)
 - **i18n:** English, French, German and Spanish for the manifest, the runtime texts, the documentation and the README
 
+[0.1.2]: https://github.com/William-De71/gladys-google-gemini/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/William-De71/gladys-google-gemini/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/William-De71/gladys-google-gemini/releases/tag/v0.1.0
