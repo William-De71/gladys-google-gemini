@@ -412,15 +412,209 @@ export function breakRequiredRefLoops(schema) {
   return relax(schema);
 }
 
+/** The last schema level of `simplifyToolSchema`. */
+export const MAX_SCHEMA_LEVEL = 2;
+
+/** Above this many values, an enum is written in the description at level 1. */
+const LONG_ENUM = 10;
+
+const DATA_KEYWORDS = new Set(['enum', 'const', 'default', 'examples', 'required']);
+
+function withDescription(node, text) {
+  return node.description ? `${node.description} ${text}` : text;
+}
+
+/**
+ * @description The long value lists of a level 2 schema: each is written once
+ * in the top description, and the summaries name it `<name>`.
+ * @param {object} defs - The definitions of the schema, to resolve `$ref`.
+ * @returns {object} `{ label(name, values), text() }`.
+ */
+function createValueCatalog(defs) {
+  const lists = new Map(); // name -> serialized values
+  return {
+    defs,
+    label(name, values) {
+      const serialized = values.map((value) => JSON.stringify(value)).join(', ');
+      const base = String(name || 'values').replace(/[^\w.-]/g, '_');
+      let label = base;
+      for (let n = 2; lists.has(label) && lists.get(label) !== serialized; n += 1) {
+        label = `${base}_${n}`;
+      }
+      lists.set(label, serialized);
+      return `<${label}>`;
+    },
+    text() {
+      return [...lists.entries()].map(([label, values]) => `<${label}> is one of: ${values}.`);
+    },
+  };
+}
+
+/** A short type of a property, for the summary of a union branch. */
+function shortType(node, name, catalog) {
+  if (!node || typeof node !== 'object') {
+    return 'any';
+  }
+  if (node.const !== undefined) {
+    return JSON.stringify(node.const);
+  }
+  if (Array.isArray(node.enum)) {
+    return node.enum.length <= LONG_ENUM
+      ? node.enum.map((value) => JSON.stringify(value)).join('|')
+      : catalog.label(name, node.enum);
+  }
+  if (node.$ref) {
+    const target = refName(node.$ref);
+    const def = catalog.defs[target];
+    return def && !isUnionOfObjects(def) && !isObjectBranch(def)
+      ? shortType(def, target, catalog)
+      : 'object';
+  }
+  if (node.type === 'array') {
+    return `${shortType(node.items, name, catalog)}[]`;
+  }
+  if (Array.isArray(node.type)) {
+    return node.type.join('|');
+  }
+  if (node.type) {
+    return node.type;
+  }
+  if (node.anyOf || node.oneOf) {
+    return [...new Set((node.anyOf ?? node.oneOf).map((n) => shortType(n, name, catalog)))].join(
+      '|',
+    );
+  }
+  return 'any';
+}
+
+/** `{ type: "x", a: string, b?: number[] }`: one branch of a union, in one line. */
+function summarizeBranch(branch, catalog) {
+  const required = new Set(branch.required ?? []);
+  const fields = Object.entries(branch.properties ?? {}).map(
+    ([name, value]) =>
+      `${name}${required.has(name) ? '' : '?'}: ${shortType(value, name, catalog)}`,
+  );
+  return `{ ${fields.join(', ')} }`;
+}
+
+function isObjectBranch(branch) {
+  return Boolean(
+    branch && typeof branch === 'object' && (branch.type === 'object' || branch.properties),
+  );
+}
+
+function isUnionOfObjects(node) {
+  return ['oneOf', 'anyOf'].some(
+    (key) => Array.isArray(node?.[key]) && node[key].length > 1 && node[key].every(isObjectBranch),
+  );
+}
+
+/**
+ * @description A lighter copy of a tool schema, for Gemini when it refuses
+ * one with "The specified schema produces a constraint that has too many
+ * states for serving": Gemini compiles the schema into the grammar that
+ * constrains the arguments, and the scene.create schema of the core (dozens
+ * of action and trigger shapes, the selectors of every device of the home)
+ * is too large for it. What leaves the schema stays in the descriptions, so
+ * the model still knows it; the core validates the arguments with its own
+ * schema and answers the model with the precise mistakes.
+ *  - level 0: the schema as it is (with `breakRequiredRefLoops`);
+ *  - level 1: the enums of more than 10 values become strings that list
+ *    them in the description;
+ *  - level 2: also, every union of objects (`oneOf` / `anyOf`) becomes a
+ *    plain object whose description sums up each shape; the long value
+ *    lists of those shapes are written once, in the top description.
+ * @param {object} schema - The JSON Schema of a tool.
+ * @param {number} level - 0, 1 or 2.
+ * @returns {object} The schema to send.
+ */
+export function simplifyToolSchema(schema, level = 0) {
+  const loopFree = breakRequiredRefLoops(schema);
+  if (level <= 0) {
+    return loopFree;
+  }
+  const catalog = createValueCatalog({
+    ...(loopFree.definitions ?? {}),
+    ...(loopFree.$defs ?? {}),
+  });
+  const simplify = (node) => {
+    if (Array.isArray(node)) {
+      return node.map(simplify);
+    }
+    if (!node || typeof node !== 'object') {
+      return node;
+    }
+    if (level >= 2 && isUnionOfObjects(node)) {
+      const key = Array.isArray(node.oneOf) ? 'oneOf' : 'anyOf';
+      const { [key]: branches, ...rest } = node;
+      const shapes = branches.map((branch) => summarizeBranch(branch, catalog)).join(' | ');
+      return simplify({
+        ...rest,
+        type: 'object',
+        description: withDescription(node, `One of these shapes: ${shapes}.`),
+      });
+    }
+    if (Array.isArray(node.enum) && node.enum.length > LONG_ENUM) {
+      const { enum: values, ...rest } = node;
+      return {
+        ...rest,
+        type: rest.type ?? 'string',
+        description: withDescription(
+          node,
+          `One of: ${values.map((value) => JSON.stringify(value)).join(', ')}.`,
+        ),
+      };
+    }
+    const out = {};
+    for (const [key, value] of Object.entries(node)) {
+      out[key] = DATA_KEYWORDS.has(key) ? value : simplify(value);
+    }
+    return out;
+  };
+  const out = simplify(loopFree);
+  // The definitions no longer referenced (the unions held the $ref) go.
+  for (const key of ['$defs', 'definitions']) {
+    if (out[key]) {
+      const { [key]: defs, ...rest } = out;
+      const used = collectRefs([rest, ...Object.values(defs)]);
+      const kept = Object.fromEntries(Object.entries(defs).filter(([name]) => used.has(name)));
+      if (Object.keys(kept).length > 0) {
+        out[key] = kept;
+      } else {
+        delete out[key];
+      }
+    }
+  }
+  const lists = catalog.text();
+  if (lists.length > 0) {
+    out.description = withDescription(out, lists.join(' '));
+  }
+  return out;
+}
+
+/**
+ * @description Whether Gemini refused the tool schemas as too complex.
+ * @param {unknown} err - The error.
+ * @returns {boolean} True for the "too many states" refusal.
+ */
+export function refusedSchemaComplexity(err) {
+  return (
+    err instanceof GeminiError &&
+    err.kind === ERROR_KINDS.REQUEST &&
+    /too many states|schema.{0,40}(too (large|complex)|exceeds)/i.test(err.message)
+  );
+}
+
 /**
  * @description OpenAI tools -> one Gemini tool with function declarations.
  * The JSON Schema of the core goes in `parametersJsonSchema`, which takes
  * JSON Schema as it is (the older `parameters` field only takes an OpenAPI
  * subset), apart from the required ref loops (see `breakRequiredRefLoops`).
  * @param {Array<object>} tools - The tools of the core.
+ * @param {number} [schemaLevel] - The level of `simplifyToolSchema`.
  * @returns {Array<object>} `[{ functionDeclarations }]`, or [] without tools.
  */
-export function toGeminiTools(tools) {
+export function toGeminiTools(tools, schemaLevel = 0) {
   const declarations = (tools ?? [])
     .filter((tool) => tool?.type === 'function' && typeof tool.function?.name === 'string')
     .map((tool) => {
@@ -434,7 +628,7 @@ export function toGeminiTools(tools) {
       };
       const parameters = tool.function.parameters;
       if (parameters && typeof parameters === 'object' && !Array.isArray(parameters)) {
-        declaration.parametersJsonSchema = breakRequiredRefLoops(parameters);
+        declaration.parametersJsonSchema = simplifyToolSchema(parameters, schemaLevel);
       }
       return declaration;
     });

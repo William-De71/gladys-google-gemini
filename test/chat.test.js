@@ -212,6 +212,112 @@ test('a custom model that refuses the thinking level is asked again without it, 
   assert.equal(api.requests[2].body.generationConfig.thinkingConfig, undefined);
 });
 
+const TOO_MANY_STATES =
+  'The specified schema produces a constraint that has too many states for serving. Typical causes of this error are schemas with lots of text (for example, very long property or enum names)';
+
+const UNION_TOOLS = [
+  {
+    type: 'function',
+    function: {
+      name: 'scene_create',
+      description: 'Create a scene',
+      parameters: {
+        type: 'object',
+        properties: {
+          actions: {
+            type: 'array',
+            items: {
+              oneOf: [
+                {
+                  type: 'object',
+                  properties: {
+                    type: { const: 'light.turn-on' },
+                    devices: {
+                      type: 'array',
+                      items: {
+                        type: 'string',
+                        enum: Array.from({ length: 12 }, (_, i) => `l${i}`),
+                      },
+                    },
+                  },
+                  required: ['type', 'devices'],
+                },
+                {
+                  type: 'object',
+                  properties: { type: { const: 'sms.send' }, text: { type: 'string' } },
+                  required: ['type', 'text'],
+                },
+              ],
+            },
+          },
+        },
+        required: ['actions'],
+      },
+    },
+  },
+];
+
+test('tool schemas too complex for Gemini are sent again lighter, and the level is kept', async (t) => {
+  const { api, handler, recorded } = await setup(t);
+  const refusal = {
+    status: 400,
+    body: googleError(400, 'INVALID_ARGUMENT', TOO_MANY_STATES),
+  };
+  api.reply('POST generateContent', refusal);
+  api.reply('POST generateContent', refusal);
+  const ask = () =>
+    handler({
+      messages: [{ role: 'user', content: 'Tu vois ma scène Noël ?' }],
+      tools: UNION_TOOLS,
+      purpose: 'chat',
+    });
+  const answer = await ask();
+  assert.equal(answer.choices[0].message.content, 'Bonjour !');
+  const schemaOf = (i) =>
+    api.requests[i].body.tools[0].functionDeclarations[0].parametersJsonSchema;
+  assert.ok(schemaOf(0).properties.actions.items.oneOf, 'level 0: the schema as it is');
+  assert.ok(schemaOf(1).properties.actions.items.oneOf, 'level 1: unions kept');
+  assert.equal(
+    schemaOf(1).properties.actions.items.oneOf[0].properties.devices.items.enum,
+    undefined,
+    'level 1: the long enum is in the description',
+  );
+  const level2 = schemaOf(2);
+  assert.equal(level2.properties.actions.items.oneOf, undefined);
+  assert.equal(level2.properties.actions.items.type, 'object');
+  assert.match(
+    level2.properties.actions.items.description,
+    /"light\.turn-on", devices: <devices>\[\]/,
+  );
+  assert.match(level2.description, /<devices> is one of: "l0", "l1"/);
+  assert.equal(recorded.failures.length, 0);
+
+  // The next request with the same tools starts at the level that worked.
+  await ask();
+  assert.equal(api.requests.length, 4);
+  assert.equal(schemaOf(3).properties.actions.items.oneOf, undefined);
+});
+
+test('tool schemas still too complex at the last level: the refusal reaches the core', async (t) => {
+  const { api, handler, recorded } = await setup(t);
+  for (let i = 0; i < 3; i += 1) {
+    api.reply('POST generateContent', {
+      status: 400,
+      body: googleError(400, 'INVALID_ARGUMENT', TOO_MANY_STATES),
+    });
+  }
+  await assert.rejects(
+    handler({
+      messages: [{ role: 'user', content: 'Bonjour' }],
+      tools: UNION_TOOLS,
+      purpose: 'chat',
+    }),
+    (err) => err.kind === ERROR_KINDS.REQUEST && /too many states/.test(err.message),
+  );
+  assert.equal(api.requests.length, 3);
+  assert.equal(recorded.failures.length, 1);
+});
+
 test('a malformed function call is asked again once', async (t) => {
   const { api, handler } = await setup(t);
   api.reply('POST generateContent', {

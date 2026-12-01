@@ -15,14 +15,22 @@
 // `store: false` on every request: Google does not log the conversation in
 // the "Logs and datasets" of the project (logging is on by default for the
 // new paid projects since 2026-10-26).
+//
+// Tool schemas Gemini finds too complex ("too many states for serving", the
+// scene.create schema of a well-stocked home): the request is sent again
+// with lighter schemas (convert.js `simplifyToolSchema`), and the level that
+// worked is kept for that set of tools until the integration restarts.
 // -----------------------------------------------------------------------------
 
+import { createHash } from 'node:crypto';
 import { AI_CHAT_PURPOSES, createLogger } from '@gladysassistant/integration-sdk';
 import { MAX_TOKENS_MAX, modelName, resolveModel, thinkingLevelFor } from './config.js';
 import {
   BROKEN_FINISH,
   createSignatureStore,
   hasImages,
+  MAX_SCHEMA_LEVEL,
+  refusedSchemaComplexity,
   toGeminiContents,
   toGeminiToolConfig,
   toGeminiTools,
@@ -57,12 +65,13 @@ export function useOf(purpose) {
  * @param {object} [options] - Options.
  * @param {object} [options.signatures] - The signature store.
  * @param {Set<string>} [options.noThinking] - Models that refused `thinkingConfig`.
+ * @param {number} [options.schemaLevel] - The level of the tool schemas.
  * @returns {{ model: string, body: object }} The model and the body.
  */
 export function buildRequest(
   request,
   config,
-  { signatures = createSignatureStore(), noThinking = new Set() } = {},
+  { signatures = createSignatureStore(), noThinking = new Set(), schemaLevel = 0 } = {},
 ) {
   const router = request?.purpose === AI_CHAT_PURPOSES.INTENT_CLASSIFICATION;
   const model = resolveModel(config, router ? 'fast_model' : 'model');
@@ -87,7 +96,7 @@ export function buildRequest(
   if (body.contents.length === 0) {
     throw new GeminiError(ERROR_KINDS.REQUEST, 'The request carries no message to answer');
   }
-  const tools = toGeminiTools(request?.tools);
+  const tools = toGeminiTools(request?.tools, schemaLevel);
   if (tools.length > 0) {
     body.tools = tools;
     const toolConfig = toGeminiToolConfig(request?.tool_choice);
@@ -115,6 +124,21 @@ function refusedThinking(err) {
   );
 }
 
+/** How many sets of tools keep the schema level that worked. */
+const SCHEMA_LEVELS_MAX = 50;
+
+/**
+ * @description The key of a set of tools (their schemas change with the home).
+ * @param {unknown} tools - The `tools` of the request.
+ * @returns {string|undefined} A hash, undefined without tools.
+ */
+function toolsKey(tools) {
+  if (!Array.isArray(tools) || tools.length === 0) {
+    return undefined;
+  }
+  return createHash('sha256').update(JSON.stringify(tools)).digest('base64url');
+}
+
 /**
  * @description Create the `onAiChat` handler.
  * @param {object} options - Options.
@@ -139,6 +163,8 @@ export function createChatHandler({
   // Models that refused `thinkingConfig` (a custom model without thinking):
   // never sent to them again until the integration restarts.
   const noThinking = new Set();
+  // Schema level that Gemini accepted, by set of tools (see the header).
+  const schemaLevels = new Map();
 
   return async function onAiChat(request) {
     const config = getConfig();
@@ -149,19 +175,37 @@ export function createChatHandler({
     const left = () => Math.max(1000, budget - (now() - started));
     let model;
     try {
-      let built = buildRequest(request, config, { signatures, noThinking });
+      const key = toolsKey(request?.tools);
+      let schemaLevel = (key && schemaLevels.get(key)) || 0;
+      const build = () => buildRequest(request, config, { signatures, noThinking, schemaLevel });
+      let built = build();
       model = built.model;
       const call = async () => {
-        try {
-          return await client.generateContent(built.model, built.body, { timeoutMs: left() });
-        } catch (err) {
-          if (!built.body.generationConfig.thinkingConfig || !refusedThinking(err)) {
-            throw err;
+        for (;;) {
+          try {
+            return await client.generateContent(built.model, built.body, { timeoutMs: left() });
+          } catch (err) {
+            if (built.body.generationConfig.thinkingConfig && refusedThinking(err)) {
+              logger.warn(`${built.model} refused the thinking level: sent without it from now on`);
+              noThinking.add(built.model);
+            } else if (
+              built.body.tools &&
+              schemaLevel < MAX_SCHEMA_LEVEL &&
+              refusedSchemaComplexity(err)
+            ) {
+              schemaLevel += 1;
+              logger.warn(
+                `Gemini found the tool schemas too complex: sent again simplified (level ${schemaLevel})`,
+              );
+              if (schemaLevels.size >= SCHEMA_LEVELS_MAX) {
+                schemaLevels.delete(schemaLevels.keys().next().value);
+              }
+              schemaLevels.set(key, schemaLevel);
+            } else {
+              throw err;
+            }
+            built = build();
           }
-          logger.warn(`${built.model} refused the thinking level: sent without it from now on`);
-          noThinking.add(built.model);
-          built = buildRequest(request, config, { signatures, noThinking });
-          return client.generateContent(built.model, built.body, { timeoutMs: left() });
         }
       };
 

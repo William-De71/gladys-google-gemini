@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { validateAiCompletion } from '@gladysassistant/integration-sdk';
+import { ERROR_KINDS, GeminiError } from '../src/gemini-api.js';
 import {
   createSignatureStore,
   hasImages,
@@ -10,6 +11,8 @@ import {
   toGeminiToolConfig,
   toGeminiTools,
   breakRequiredRefLoops,
+  refusedSchemaComplexity,
+  simplifyToolSchema,
   toOpenAiCompletion,
   toOpenAiUsage,
 } from '../src/convert.js';
@@ -249,6 +252,76 @@ test('tools: a recursive schema whose loop is only required fields is made break
     $defs: { room: { type: 'string' } },
   };
   assert.equal(breakRequiredRefLoops(flat), flat, 'no loop: the same object');
+});
+
+test('simplifyToolSchema: level 1 loosens the long enums, level 2 the unions, values kept', () => {
+  const long = Array.from({ length: 11 }, (_, i) => `f${i}`);
+  const schema = {
+    type: 'object',
+    description: 'Scene.',
+    properties: {
+      icon: { type: 'string', enum: ['bell', 'home'] },
+      feature: { $ref: '#/$defs/device_feature' },
+      trigger: {
+        anyOf: [
+          {
+            type: 'object',
+            properties: {
+              type: { const: 'device.new-state' },
+              device_feature: { $ref: '#/$defs/device_feature' },
+            },
+            required: ['type', 'device_feature'],
+          },
+          {
+            type: 'object',
+            properties: { type: { const: 'time.changed' }, at: { type: 'string' } },
+          },
+        ],
+      },
+      value: { anyOf: [{ type: 'number' }, { type: 'string' }] },
+    },
+    $defs: { device_feature: { type: 'string', enum: long } },
+  };
+  const before = JSON.stringify(schema);
+
+  assert.deepEqual(simplifyToolSchema(schema, 0), schema);
+
+  const level1 = simplifyToolSchema(schema, 1);
+  assert.deepEqual(level1.properties.icon.enum, ['bell', 'home'], 'a short enum stays');
+  assert.equal(level1.$defs.device_feature.enum, undefined);
+  assert.match(level1.$defs.device_feature.description, /^One of: "f0", .*"f10"\.$/);
+  assert.equal(level1.properties.trigger.anyOf.length, 2);
+
+  const level2 = simplifyToolSchema(schema, 2);
+  assert.equal(level2.properties.trigger.anyOf, undefined);
+  assert.equal(level2.properties.trigger.type, 'object');
+  assert.equal(
+    level2.properties.trigger.description,
+    'One of these shapes: { type: "device.new-state", device_feature: <device_feature> } | { type?: "time.changed", at?: string }.',
+  );
+  assert.deepEqual(
+    level2.properties.value,
+    { anyOf: [{ type: 'number' }, { type: 'string' }] },
+    'a union of scalars stays',
+  );
+  assert.match(level2.description, /^Scene\. <device_feature> is one of: "f0", /);
+  assert.ok(level2.$defs.device_feature, 'still referenced by `feature`');
+  assert.equal(JSON.stringify(schema), before, 'the schema of the core is not changed');
+});
+
+test('refusedSchemaComplexity: only the "too many states" refusal', () => {
+  const refusal = (message, kind = ERROR_KINDS.REQUEST) => new GeminiError(kind, message);
+  assert.equal(
+    refusedSchemaComplexity(
+      refusal(
+        'HTTP 400: The specified schema produces a constraint that has too many states for serving.',
+      ),
+    ),
+    true,
+  );
+  assert.equal(refusedSchemaComplexity(refusal('HTTP 400: API key not valid')), false);
+  assert.equal(refusedSchemaComplexity(refusal('too many states', ERROR_KINDS.SERVER)), false);
+  assert.equal(refusedSchemaComplexity(new Error('too many states')), false);
 });
 
 test('tool_choice: required is ANY, a named function is allowed alone', () => {

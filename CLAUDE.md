@@ -90,6 +90,15 @@ test/helpers/fake-gemini.js     the fake API (generateContent, models.get, 400 o
   `skip_thought_signature_validator` on the first call of its turn. Never send
   `temperature`, `topP`, `topK`, `candidateCount` or a final `model` turn
   (refused or ignored since Gemini 3.6).
+- **Tool schemas are sent as the core writes them**, with two exceptions in
+  `convert.js`: `breakRequiredRefLoops` drops the `minItems` that make a
+  `$ref` loop of required fields (refused with a 400 "ref loops are only
+  supported if…"; the `if` of the scene conditions), and on a 400 "too many
+  states for serving" `simplifyToolSchema` sends them again lighter (level 1:
+  long enums into the description; level 2: unions of objects summed up in
+  the description, long value lists written once at the top). The level that
+  worked is kept per set of tools. Never drop information: what leaves the
+  schema goes into a description; the core validates the arguments again.
 - **`store: false`** on every request (logging is on by default for new paid
   projects since 2026-10-26).
 - **The completion is bounded like the core does** (`validateAiCompletion`):
